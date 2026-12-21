@@ -1,0 +1,4 @@
+aiohttp>=3.9
+edge-tts>=7.3.1
+pygame>=2.6.1
+SpeechRecognition[audio]>=3.14

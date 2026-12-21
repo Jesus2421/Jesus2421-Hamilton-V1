@@ -1,0 +1,15 @@
+data/hamilton_history.sqlite3
+data/hamilton_knowledge.sqlite3
+
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Packaged application output and bundled Python runtime
+build/
+dist/
+HamiltonGPT/
+
+build_exe.bat
