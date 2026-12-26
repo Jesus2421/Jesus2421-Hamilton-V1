@@ -16,7 +16,9 @@ from core.config import (
     SYSTEM_PROMPT,
     TEMPERATURE,
 )
+from identity.personality_manager import PersonalityManager
 from memory.conversation_memory import ConversationMemory
+from memory.MotorCognitivo import MINIMUM_CONFIDENCE, MotorCognitivo
 from memory.knowledge_base import KnowledgeBase, KnowledgeBaseError, KnowledgeResult
 from memory.personal_memory import PersonalFact, PersonalMemory, PersonalMemoryError
 from tools.AbrirProyecto import (
@@ -69,9 +71,14 @@ def post_json(url: str, payload: dict[str, Any], timeout: int) -> dict[str, Any]
 class HamiltonController:
     def __init__(self, model: str) -> None:
         self.model = model
+        self.personality_manager = PersonalityManager()
         self.memory = ConversationMemory()
         self.knowledge_base = KnowledgeBase()
         self.personal_memory = PersonalMemory()
+        self.motor_cognitivo = MotorCognitivo(
+            memoria_personal=self.personal_memory,
+            base_conocimiento=self.knowledge_base,
+        )
         system_prompt = self._build_system_prompt()
         self.messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
@@ -83,7 +90,7 @@ class HamiltonController:
     def run(self) -> None:
         print("\n[4/4] Hamilton listo")
         print(f"  Modelo activo: {self.model}")
-        print("  Comandos: /ayuda, /estado, /limpiar, /buscar, /kb, /recordar, /memoria, /olvidar, /proyecto, /salir")
+        print("  Comandos: /ayuda, /estado, /limpiar, /buscar, /kb, /recordar, /actualizar, /consolidar, /memoria, /olvidar, /proyecto, /salir")
         print("  El historial se guarda localmente; usa /limpiar para borrarlo.")
         print("-" * 64)
 
@@ -114,20 +121,25 @@ class HamiltonController:
                 return
             if action == "message":
                 try:
-                    knowledge_results = self.knowledge_base.search(user_text)
-                except KnowledgeBaseError as exc:
-                    print(f"Hamilton > No se pudo consultar la base de conocimiento: {exc}")
+                    context = self.motor_cognitivo.construir_contexto(user_text)
+                except (KnowledgeBaseError, PersonalMemoryError) as exc:
+                    print(f"Hamilton > No se pudo recuperar el contexto: {exc}")
                     continue
-                if knowledge_results:
-                    print("\nInformación local utilizada:")
-                    for index, result in enumerate(knowledge_results, start=1):
-                        print(f"  [K{index}] {result.title}")
-                    self._send_message(
-                        user_text,
-                        self._format_knowledge_context(knowledge_results),
-                    )
+                if context:
+                    print("\nFuentes locales de confianza añadidas al contexto.")
+                    self._send_message(user_text, context)
                 else:
                     self._send_message(user_text)
+
+    def hibernate(self) -> None:
+        result = post_json(
+            f"{OLLAMA_URL}/api/generate",
+            {"model": self.model, "keep_alive": 0},
+            timeout=5,
+        )
+        error = result.get("error")
+        if error:
+            raise RuntimeError(f"Ollama no pudo descargar el modelo: {error}")
 
     def _handle_command(self, user_text: str) -> Literal["exit", "handled", "message"]:
         command = user_text.lower()
@@ -139,6 +151,8 @@ class HamiltonController:
             print("  /estado  Muestra el modelo y el endpoint configurados.")
             print("  /limpiar Borra el historial de conversación.")
             print("  /recordar <dato> Guarda una preferencia o dato explícito.")
+            print("  /actualizar <id> <dato> Corrige un recuerdo y conserva su historial.")
+            print("  /consolidar Une recuerdos duplicados sin perder el historial.")
             print("  /memoria  Lista los datos que Hamilton conserva.")
             print("  /olvidar <id> Elimina un dato aprendido.")
             print("  /buscar <consulta> Busca información en internet.")
@@ -167,23 +181,35 @@ class HamiltonController:
         if command_parts:
             operation = command_parts[0].lower()
             argument = command_parts[1].strip() if len(command_parts) == 2 else ""
-            if operation in {"/recordar", "/memoria", "/olvidar"}:
+            if operation in {
+                "/recordar",
+                "/actualizar",
+                "/consolidar",
+                "/memoria",
+                "/olvidar",
+            }:
                 self._handle_personal_memory_command(operation, argument)
                 return "handled"
         return "message"
 
     def _build_system_prompt(self) -> str:
-        facts = self.personal_memory.search("", limit=12)
+        identity_prompt = self.personality_manager.build_system_prompt()
+        system_prompt = f"{identity_prompt}\n\n{SYSTEM_PROMPT}"
+        facts = [
+            fact
+            for fact in self.personal_memory.search("", limit=12)
+            if fact.confidence >= MINIMUM_CONFIDENCE
+        ]
         if not facts:
-            return SYSTEM_PROMPT
+            return system_prompt
 
         entries = "\n".join(
-            f"- [{fact.id}] {fact.content}"
+            f"- [{fact.id}] [{fact.category}; confianza {fact.confidence:.2f}] {fact.content}"
             for fact in facts
         )
         return (
-            SYSTEM_PROMPT
-            + "\n\nMemoria personal persistente aprobada explícitamente por el usuario:\n"
+            system_prompt
+            + "\n\nMemoria personal persistente disponible:\n"
             + entries
             + "\nÚsala solo cuando sea relevante. Si entra en conflicto con información "
             "actual o el usuario quiere cambiarla, acláralo. Nunca inventes datos "
@@ -206,28 +232,59 @@ class HamiltonController:
             match = re.match(pattern, text, flags=re.IGNORECASE | re.DOTALL)
             if match:
                 try:
-                    fact = self.personal_memory.add_fact(
-                        match.group(1).strip(),
-                        source="conversation",
+                    result = self.motor_cognitivo.actualizar_recuerdo(
+                        {
+                            "content": match.group(1).strip(),
+                            "source": "conversation",
+                        }
                     )
                 except PersonalMemoryError as exc:
                     self.last_persistence_error = str(exc)
                     return None
-                if fact:
+                if result.fact:
                     self._refresh_personal_context()
-                    return fact
+                    return result.fact
+                if result.question:
+                    self.last_persistence_error = result.question
         return None
 
     def _handle_personal_memory_command(self, operation: str, argument: str) -> None:
         try:
-            if operation == "/recordar":
+            if operation == "/consolidar":
+                merged = self.motor_cognitivo.consolidar_experiencias()
+                self._refresh_personal_context()
+                print(f"Hamilton > Consolidé {merged} recuerdos duplicados.")
+            elif operation in {"/recordar", "/actualizar"}:
                 if not argument:
-                    print("Uso: /recordar <dato que quieras que Hamilton conserve>")
+                    if operation == "/actualizar":
+                        print("Uso: /actualizar <id> <dato corregido>")
+                    else:
+                        print("Uso: /recordar <dato que quieras que Hamilton conserve>")
                     return
-                fact = self.personal_memory.add_fact(argument, source="command")
-                if fact:
+                replacement_id: int | None = None
+                content = argument
+                if operation == "/actualizar":
+                    parts = argument.split(maxsplit=1)
+                    if len(parts) != 2 or not parts[0].isdigit():
+                        print("Uso: /actualizar <id numérico> <dato corregido>")
+                        return
+                    replacement_id = int(parts[0])
+                    content = parts[1].strip()
+                information: dict[str, object] = {
+                    "content": content,
+                    "source": "command",
+                }
+                if replacement_id is not None:
+                    information["replace_id"] = replacement_id
+                result = self.motor_cognitivo.actualizar_recuerdo(information)
+                if result.question:
+                    print(f"Hamilton > {result.question}")
+                elif result.fact:
                     self._refresh_personal_context()
-                    print(f"Hamilton > Recordé el dato [{fact.id}]: {fact.content}")
+                    verb = "Actualicé" if result.status == "updated" else "Recordé"
+                    print(f"Hamilton > {verb} el dato [{result.fact.id}]: {result.fact.content}")
+                else:
+                    print("Hamilton > No se pudo guardar el recuerdo.")
             elif operation == "/memoria":
                 facts = self.personal_memory.list_facts()
                 if not facts:
@@ -235,7 +292,10 @@ class HamiltonController:
                     return
                 print("Hamilton > Memoria personal:")
                 for fact in facts:
-                    print(f"  [{fact.id}] {fact.content}")
+                    print(
+                        f"  [{fact.id}] [{fact.category}; "
+                        f"confianza {fact.confidence:.2f}] {fact.content}"
+                    )
             elif operation == "/olvidar":
                 if not argument:
                     print("Uso: /olvidar <id>")

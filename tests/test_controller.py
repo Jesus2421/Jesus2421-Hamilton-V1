@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from core.controller import HamiltonController
+from memory.MotorCognitivo import MotorCognitivo
 from memory.personal_memory import PersonalMemory
 
 
@@ -16,6 +17,45 @@ class HamiltonControllerMessageTests(unittest.TestCase):
         self.controller.memory = Mock()
         self.save_exchange = Mock()
         self.controller.memory.save_exchange = self.save_exchange
+
+    @patch("core.controller.post_json", return_value={})
+    def test_hibernate_unloads_the_active_ollama_model(self, post_json: Mock) -> None:
+        self.controller.hibernate()
+
+        post_json.assert_called_once_with(
+            "http://localhost:11434/api/generate",
+            {"model": "test-model", "keep_alive": 0},
+            timeout=5,
+        )
+
+    @patch(
+        "core.controller.post_json",
+        return_value={"message": {"content": "Hola"}},
+    )
+    def test_identity_configuration_is_sent_as_system_prompt(self, post_json: Mock) -> None:
+        with (
+            patch("core.controller.ConversationMemory") as conversation_memory,
+            patch("core.controller.PersonalMemory") as personal_memory,
+        ):
+            conversation_memory.return_value.load_messages.return_value = []
+            personal_memory.return_value.search.return_value = []
+            controller = HamiltonController("test-model")
+
+        controller.send_message("Hola")
+
+        messages = post_json.call_args.args[1]["messages"]
+        self.assertEqual(messages[0]["role"], "system")
+        self.assertIn("## PERSONALIDAD", messages[0]["content"])
+        self.assertIn("- temperament: equilibrado", messages[0]["content"])
+        self.assertIn(
+            "- address: de usted, salvo que el usuario pida lo contrario",
+            messages[0]["content"],
+        )
+        self.assertIn("Responde en español", messages[0]["content"])
+        self.assertNotIn(
+            "Tu personalidad es la de un asistente tecnológico",
+            messages[0]["content"],
+        )
 
     @patch(
         "core.controller.post_json",
@@ -83,6 +123,10 @@ class HamiltonControllerMessageTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             self.controller.personal_memory = PersonalMemory(
                 Path(temporary_directory) / "memory.sqlite3"
+            )
+            self.controller.motor_cognitivo = MotorCognitivo(
+                self.controller.personal_memory,
+                self.controller.knowledge_base,
             )
 
             answer = self.controller.send_message("Recuerda que prefiero respuestas breves")

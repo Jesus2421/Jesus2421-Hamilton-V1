@@ -21,12 +21,14 @@ import speech_recognition as sr
 from edge_tts.exceptions import EdgeTTSException
 
 from actuators.speech.engene import TTSEngine
-from core.config import APP_NAME, MODEL_NAME, OLLAMA_URL
+from core.config import APP_NAME, IDLE_TIMEOUT_SECONDS, MODEL_NAME, OLLAMA_URL
 from core.controller import HamiltonController
+from core.hibernation import idle_timeout_elapsed
 from core.lifecycle import get_json
 from memory.knowledge_base import KnowledgeBaseError
 from memory.personal_memory import PersonalMemoryError
 from perception.audio.player import AudioPlayer
+from perception.audio.wake_word import WAKE_RESPONSE, listen_for_wake_word, list_input_devices
 from perception.vision.Vision import VisionError, capture_screen_png
 from tools.AbrirProyecto import (
     ProjectCreationError,
@@ -77,9 +79,18 @@ class HamiltonGUI:
         self.model_responses: Queue[tuple[list[str] | None, str | None]] = Queue()
         self.voice_input_results: Queue[tuple[bool, str]] = Queue()
         self.voice_output_results: Queue[tuple[bool, str]] = Queue()
+        self.hibernate_results: Queue[tuple[bool, str]] = Queue()
+        self.wake_word_results: Queue[tuple[bool, str]] = Queue()
         self.available_models: list[str] = []
         self.models_loading = False
         self.busy = False
+        self.hibernating = False
+        self.hibernated = False
+        self.wake_response_pending = False
+        self.wake_word_stop = threading.Event()
+        self.wake_word_thread: threading.Thread | None = None
+        self.microphone_device_index: int | None = None
+        self.last_activity_at = time.monotonic()
         self.voice_enabled = True
         self.speech_stop = threading.Event()
         self.tts_engine = TTSEngine()
@@ -100,10 +111,14 @@ class HamiltonGUI:
         self._build_header()
         self._build_dashboard()
         self._build_footer()
+        self.root.bind_all("<KeyPress>", self._record_activity, add="+")
+        self.root.bind_all("<ButtonPress>", self._record_activity, add="+")
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
         self._show_history()
         self._load_models()
         self._update_clock()
         self.root.after(100, self._process_responses)
+        self.root.after(10000, self._check_inactivity)
 
     def run(self) -> None:
         self.root.mainloop()
@@ -444,6 +459,21 @@ class HamiltonGUI:
         self.voice_button.pack(side="left", padx=6, pady=3)
         self.microphone_button = self._button(footer, "MIC • GOOGLE", self._start_listening, color=CYAN)
         self.microphone_button.pack(side="right", padx=12, pady=3)
+        self.microphone_select_button = self._button(
+            footer,
+            "MIC: SISTEMA",
+            self._show_microphone_menu,
+            color=CYAN_DIM,
+        )
+        self.microphone_select_button.pack(side="right", padx=4, pady=3)
+        self.microphone_menu = tk.Menu(
+            self.root,
+            tearoff=False,
+            bg=PANEL_DARK,
+            fg=TEXT,
+            activebackground="#0a2638",
+            activeforeground="#ffffff",
+        )
         self._label(footer, "Hamilton  •  v0.0.1", color=MUTED, size=7, bg=BACKGROUND).pack(side="right", padx=16)
         self._label(footer, "AUDIO A SERVICIOS EXTERNOS", color=AMBER, size=7, bg=BACKGROUND).pack(
             side="right", padx=12
@@ -494,12 +524,19 @@ class HamiltonGUI:
         return "break"
 
     def _start_chat(self, text: str) -> None:
+        self._record_activity()
+        if self.hibernated:
+            self.wake_word_stop.set()
+        self.hibernated = False
         self._append_message("user", text)
         self.busy = True
         self._set_status("PROCESANDO")
         threading.Thread(target=self._send_in_background, args=(text,), daemon=True).start()
 
     def _start_listening(self) -> None:
+        if self.hibernated:
+            self._set_status("DI LA FRASE «HAMILTON, ¿ESTÁS AHÍ?» PARA DESPERTAR")
+            return
         if self.busy:
             self._set_status("ESPERA LA RESPUESTA ACTUAL")
             return
@@ -515,6 +552,7 @@ class HamiltonGUI:
             return
 
         self.busy = True
+        self._record_activity()
         self.microphone_button.configure(text="ESCUCHANDO...")
         self._set_status("ESCUCHANDO • GOOGLE")
         threading.Thread(target=self._listen_for_speech, daemon=True).start()
@@ -524,13 +562,19 @@ class HamiltonGUI:
         try:
             if not isinstance(recognizer, GoogleSpeechRecognizer):
                 raise RuntimeError("El reconocedor de Google no está disponible.")
-            with sr.Microphone() as source:
+            with sr.Microphone(device_index=self.microphone_device_index) as source:
                 recognizer.adjust_for_ambient_noise(source, duration=0.5)
-                audio = recognizer.listen(source, timeout=5, phrase_time_limit=20)
+                audio = recognizer.listen(source, timeout=15, phrase_time_limit=20)
             transcript = recognizer.recognize_google(audio, language="es-ES")
             self.voice_input_results.put((True, transcript))
         except sr.WaitTimeoutError:
-            self.voice_input_results.put((False, "No detecté voz. Pulsa el micrófono e inténtalo de nuevo."))
+            self.voice_input_results.put(
+                (
+                    False,
+                    "No detecté voz en 15 segundos. Habla después de pulsar el micrófono "
+                    "o selecciona otra entrada con «MIC: SISTEMA».",
+                )
+            )
         except sr.UnknownValueError:
             self.voice_input_results.put((False, "No pude entender el audio. Inténtalo otra vez."))
         except sr.RequestError as exc:
@@ -575,12 +619,11 @@ class HamiltonGUI:
 
     def _send_in_background(self, text: str) -> None:
         try:
-            results = self.controller.knowledge_base.search(text)
-            context = HamiltonController._format_knowledge_context(results) if results else None
+            context = self.controller.motor_cognitivo.construir_contexto(text) or None
             answer = self.controller.send_message(text, context)
             self.responses.put((True, self._persistence_warning(answer)))
-        except KnowledgeBaseError as exc:
-            self.responses.put((False, f"No se pudo consultar la base de conocimiento: {exc}"))
+        except (KnowledgeBaseError, PersonalMemoryError) as exc:
+            self.responses.put((False, f"No se pudo recuperar el contexto: {exc}"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             self.responses.put((False, f"Error HTTP de Ollama ({exc.code}): {detail}\nComprueba que el modelo esté instalado: ollama pull {self.controller.model}"))
@@ -674,6 +717,57 @@ class HamiltonGUI:
 
     def _process_responses(self) -> None:
         try:
+            success, message = self.hibernate_results.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.busy = False
+            self.hibernating = False
+            if success:
+                self.hibernated = True
+                self._set_status("HIBERNANDO")
+                self.wake_word_stop = threading.Event()
+                self.wake_word_thread = threading.Thread(
+                    target=listen_for_wake_word,
+                    args=(
+                        self.wake_word_stop,
+                        self.wake_word_results,
+                        self.microphone_device_index,
+                    ),
+                    daemon=True,
+                )
+                self.wake_word_thread.start()
+            else:
+                self.last_activity_at = time.monotonic()
+                self._append_message("assistant", f"No se pudo hibernar Hamilton: {message}")
+                self._set_status("ERROR DE HIBERNACIÓN")
+        try:
+            wake_detected, message = self.wake_word_results.get_nowait()
+        except Empty:
+            pass
+        else:
+            if wake_detected and self.hibernated:
+                self.hibernated = False
+                self._record_activity()
+                self.busy = True
+                self._append_message("assistant", WAKE_RESPONSE)
+                self._set_status("DESPERTANDO")
+                if self.voice_enabled:
+                    self.wake_response_pending = True
+                    self.speech_stop.clear()
+                    threading.Thread(
+                        target=self._speak_in_background,
+                        args=(WAKE_RESPONSE,),
+                        daemon=True,
+                    ).start()
+                else:
+                    self.busy = False
+                    self._set_status("LISTO")
+                    self._start_listening()
+            elif not wake_detected:
+                self._append_message("assistant", message)
+                self._set_status("ERROR DE VOZ")
+        try:
             success, message = self.responses.get_nowait()
         except Empty:
             pass
@@ -712,7 +806,11 @@ class HamiltonGUI:
             self.busy = False
             if success:
                 self._set_status("LISTO")
+                if self.wake_response_pending:
+                    self.wake_response_pending = False
+                    self._start_listening()
             else:
+                self.wake_response_pending = False
                 self._append_message("assistant", f"No se pudo generar la respuesta hablada: {error}")
                 self._set_status("ERROR DE VOZ")
         try:
@@ -728,12 +826,15 @@ class HamiltonGUI:
     def _handle_local_command(self, command: str) -> None:
         operation, _, argument = command.partition(" ")
         operation = operation.lower()
+        response = "No se pudo completar el comando."
         if operation in {"/ayuda", "/help"}:
             response = (
                 "Comandos disponibles:\n"
                 "/estado · ver el modelo y el servidor\n"
                 "/limpiar · borrar el historial local\n"
                 "/recordar <dato> · guardar una preferencia o dato explícito\n"
+                "/actualizar <id> <dato> · corregir un recuerdo conservando su historial\n"
+                "/consolidar · unir recuerdos duplicados\n"
                 "/memoria · listar datos persistentes\n"
                 "/olvidar <id> · eliminar un dato persistente\n"
                 "/buscar <consulta> · búsqueda web\n"
@@ -745,16 +846,52 @@ class HamiltonGUI:
         elif operation in {"/limpiar", "/clear"}:
             self._clear_history()
             return
-        elif operation == "/recordar":
+        elif operation in {"/recordar", "/actualizar"}:
             if not argument.strip():
-                response = "Uso: /recordar <dato que quieras que Hamilton conserve>"
+                response = (
+                    "Uso: /actualizar <id> <dato corregido>"
+                    if operation == "/actualizar"
+                    else "Uso: /recordar <dato que quieras que Hamilton conserve>"
+                )
             else:
                 try:
-                    fact = self.controller.personal_memory.add_fact(argument.strip(), source="command")
-                    self.controller._refresh_personal_context()
-                    response = f"Recordé el dato [{fact.id}]: {fact.content}" if fact else "No se indicó ningún dato."
+                    replacement_id: int | None = None
+                    content = argument.strip()
+                    if operation == "/actualizar":
+                        parts = content.split(maxsplit=1)
+                        if len(parts) != 2 or not parts[0].isdigit():
+                            response = "Uso: /actualizar <id numérico> <dato corregido>"
+                            parts = []
+                        if parts:
+                            replacement_id = int(parts[0])
+                            content = parts[1].strip()
+                    if operation == "/recordar" or replacement_id is not None:
+                        information: dict[str, object] = {
+                            "content": content,
+                            "source": "command",
+                        }
+                        if replacement_id is not None:
+                            information["replace_id"] = replacement_id
+                        result = self.controller.motor_cognitivo.actualizar_recuerdo(
+                            information
+                        )
+                        if result.question:
+                            response = result.question
+                        elif result.fact:
+                            self.controller._refresh_personal_context()
+                            verb = "Actualicé" if result.status == "updated" else "Recordé"
+                            response = f"{verb} el dato [{result.fact.id}]: {result.fact.content}"
+                        else:
+                            response = "No se pudo guardar el recuerdo."
                 except PersonalMemoryError as exc:
                     response = f"No se pudo guardar la memoria personal: {exc}"
+        elif operation == "/consolidar":
+            try:
+                merged = self.controller.motor_cognitivo.consolidar_experiencias()
+                self.controller._refresh_personal_context()
+                response = f"Consolidé {merged} recuerdos duplicados."
+            except PersonalMemoryError as exc:
+                response = f"No se pudieron consolidar los recuerdos: {exc}"
         elif operation == "/memoria":
             try:
                 facts = self.controller.personal_memory.list_facts()
@@ -762,7 +899,8 @@ class HamiltonGUI:
                     response = "No tengo datos personales persistentes."
                 else:
                     response = "Memoria personal:\n" + "\n".join(
-                        f"[{fact.id}] {fact.content}"
+                        f"[{fact.id}] [{fact.category}; confianza {fact.confidence:.2f}] "
+                        f"{fact.content}"
                         for fact in facts
                     )
             except PersonalMemoryError as exc:
@@ -987,14 +1125,18 @@ class HamiltonGUI:
             "GENERANDO VOZ",
             "CREANDO PROYECTO",
             "ANALIZANDO PANTALLA",
+            "DESPERTANDO",
         }:
             self.state_var.set("PROCESANDO")
+        elif status == "HIBERNANDO":
+            self.state_var.set("HIBERNANDO")
         elif status in {
             "ERROR DE CONEXIÓN",
             "OLLAMA DESCONECTADO",
             "SIN MODELOS INSTALADOS",
             "ERROR DE VOZ",
             "ERROR AL CREAR PROYECTO",
+            "ERROR DE HIBERNACIÓN",
         }:
             self.state_var.set("REVISAR CONEXIÓN")
         else:
@@ -1006,6 +1148,7 @@ class HamiltonGUI:
             "INSTALA UN MODELO LOCAL",
             "ERROR DE VOZ",
             "ERROR AL CREAR PROYECTO",
+            "ERROR DE HIBERNACIÓN",
         }:
             color = AMBER
         elif status in {
@@ -1017,11 +1160,89 @@ class HamiltonGUI:
             "GENERANDO VOZ",
             "CREANDO PROYECTO",
             "ANALIZANDO PANTALLA",
+            "DESPERTANDO",
         }:
             color = PURPLE
+        elif status == "HIBERNANDO":
+            color = CYAN
         else:
             color = GREEN
         self.status_indicator.configure(fg=color)
+
+    def _record_activity(self, _event: object | None = None) -> None:
+        self.last_activity_at = time.monotonic()
+
+    def _show_microphone_menu(self) -> None:
+        self.microphone_menu.delete(0, "end")
+        self.microphone_menu.add_command(
+            label="Predeterminado del sistema",
+            command=lambda: self._select_microphone(None, "SISTEMA"),
+        )
+        try:
+            devices = list_input_devices()
+        except OSError as exc:
+            messagebox.showerror("Micrófono", f"No se pudieron consultar las entradas de audio: {exc}")
+            return
+        if devices:
+            self.microphone_menu.add_separator()
+            for index, name in devices:
+                self.microphone_menu.add_command(
+                    label=f"{index}: {name}",
+                    command=lambda device_index=index, device_name=name: self._select_microphone(
+                        device_index,
+                        device_name,
+                    ),
+                )
+        else:
+            self.microphone_menu.add_command(
+                label="No se detectaron entradas de audio",
+                state="disabled",
+            )
+        try:
+            self.microphone_menu.tk_popup(
+                self.microphone_select_button.winfo_rootx(),
+                self.microphone_select_button.winfo_rooty(),
+            )
+        finally:
+            self.microphone_menu.grab_release()
+
+    def _select_microphone(self, device_index: int | None, name: str) -> None:
+        self.microphone_device_index = device_index
+        label = "SISTEMA" if device_index is None else f"{device_index}: {name[:12]}"
+        self.microphone_select_button.configure(text=f"MIC: {label}")
+        self._set_status(f"MICRÓFONO: {name}")
+
+    def _check_inactivity(self) -> None:
+        if (
+            idle_timeout_elapsed(
+                self.last_activity_at,
+                time.monotonic(),
+                IDLE_TIMEOUT_SECONDS,
+            )
+            and not self.busy
+            and not self.hibernating
+            and not self.hibernated
+            and self.available_models
+        ):
+            self.busy = True
+            self.hibernating = True
+            self._set_status("HIBERNANDO")
+            threading.Thread(target=self._hibernate_in_background, daemon=True).start()
+        self.root.after(10000, self._check_inactivity)
+
+    def _hibernate_in_background(self) -> None:
+        try:
+            self.controller.hibernate()
+        except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            self.hibernate_results.put((False, str(exc)))
+        else:
+            self.hibernate_results.put((True, ""))
+
+    def _close(self) -> None:
+        self.wake_word_stop.set()
+        if self.audio_player is not None:
+            self.audio_player.stop()
+        self.root.destroy()
 
     def _update_clock(self) -> None:
         self.clock_var.set(datetime.now().strftime("%H:%M:%S  •  %d/%m/%Y"))

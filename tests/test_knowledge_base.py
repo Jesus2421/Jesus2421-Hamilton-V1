@@ -84,11 +84,13 @@ class KnowledgeBaseTests(unittest.TestCase):
         with (
             patch("core.controller.ConversationMemory") as memory_class,
             patch("core.controller.KnowledgeBase") as knowledge_class,
+            patch("core.controller.PersonalMemory") as personal_memory_class,
             patch("builtins.input", side_effect=["¿Qué base usa Hamilton?", "/salir"]),
             patch.object(HamiltonController, "_send_message") as send_message,
         ):
             memory_class.return_value.load_messages.return_value = []
             knowledge_class.return_value.search.return_value = [result]
+            personal_memory_class.return_value.search.return_value = []
             HamiltonController("qwen2.5:15b").run()
 
         args = send_message.call_args.args

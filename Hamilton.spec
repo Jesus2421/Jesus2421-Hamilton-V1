@@ -5,7 +5,10 @@ a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
-    datas=[('interface/HAMILTON.png', 'interface')],
+    datas=[
+        ('interface/HAMILTON.png', 'interface'),
+        ('identity/config', 'identity/config'),
+    ],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

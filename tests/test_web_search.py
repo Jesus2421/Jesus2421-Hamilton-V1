@@ -10,24 +10,30 @@ from tools.web_search import (
 )
 
 
-SAMPLE_HTML = """
-<div class="result">
-  <a class="result__a" href="https://example.com/one">Example <b>One</b></a>
-  <a class="result__snippet">A useful <b>summary</b>.</a>
-</div>
-<div class="result">
-  <a class="result__a" href="//invalid.example/two">Invalid scheme</a>
-  <a class="result__snippet">This should not be returned.</a>
-</div>
-<div class="result">
-  <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Ftwo">Example Two</a>
-  <a class="result__snippet">Second result.</a>
-</div>
+SAMPLE_RSS = """<?xml version="1.0" encoding="utf-8"?>
+<rss version="2.0"><channel>
+  <title>Bing: Hamilton</title>
+  <item>
+    <title>Example One</title>
+    <link>https://example.com/one</link>
+    <description>A useful summary.</description>
+  </item>
+  <item>
+    <title>Invalid scheme</title>
+    <link>file:///invalid</link>
+    <description>This should not be returned.</description>
+  </item>
+  <item>
+    <title>Example Two</title>
+    <link>https://example.org/two</link>
+    <description>Second result.</description>
+  </item>
+</channel></rss>
 """
 
 
 class WebSearchTests(unittest.TestCase):
-    def test_parses_results_and_ignores_non_http_urls(self) -> None:
+    def test_parses_rss_results_and_ignores_non_http_urls(self) -> None:
         class FakeResponse:
             def __enter__(self):
                 return self
@@ -36,7 +42,7 @@ class WebSearchTests(unittest.TestCase):
                 return False
 
             def read(self, _limit):
-                return SAMPLE_HTML.encode("utf-8")
+                return SAMPLE_RSS.encode("utf-8")
 
         with patch("tools.web_search.urlopen", return_value=FakeResponse()):
             results = search_web("Hamilton")
@@ -47,6 +53,23 @@ class WebSearchTests(unittest.TestCase):
         self.assertEqual(results[0].snippet, "A useful summary.")
         self.assertEqual(results[1].url, "https://example.org/two")
 
+    def test_requests_bing_rss(self) -> None:
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return SAMPLE_RSS.encode("utf-8")
+
+        with patch("tools.web_search.urlopen", return_value=FakeResponse()) as urlopen_mock:
+            search_web("Hamilton")
+
+        request = urlopen_mock.call_args.args[0]
+        self.assertIn("format=rss", request.full_url)
+
     def test_rejects_empty_or_overlong_queries(self) -> None:
         with self.assertRaises(WebSearchError):
             search_web("  ")
@@ -54,12 +77,14 @@ class WebSearchTests(unittest.TestCase):
             search_web("x" * (MAX_QUERY_LENGTH + 1))
 
     def test_deduplicates_results(self) -> None:
-        duplicate_html = SAMPLE_HTML + """
-        <div class="result">
-          <a class="result__a" href="https://example.com/one">Duplicate</a>
-          <a class="result__snippet">Duplicate result.</a>
-        </div>
-        """
+        duplicate_rss = SAMPLE_RSS.replace(
+            "</channel>",
+            """<item>
+              <title>Duplicate</title>
+              <link>https://example.com/one</link>
+              <description>Duplicate result.</description>
+            </item></channel>""",
+        )
 
         class FakeResponse:
             def __enter__(self):
@@ -69,7 +94,7 @@ class WebSearchTests(unittest.TestCase):
                 return False
 
             def read(self, _limit):
-                return duplicate_html.encode("utf-8")
+                return duplicate_rss.encode("utf-8")
 
         with patch("tools.web_search.urlopen", return_value=FakeResponse()):
             results = search_web("Hamilton")
@@ -78,6 +103,35 @@ class WebSearchTests(unittest.TestCase):
             sum(result.url == "https://example.com/one" for result in results),
             1,
         )
+
+    def test_rejects_block_page_instead_of_reporting_no_results(self) -> None:
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return b"<html>Verification required</html>"
+
+        with patch("tools.web_search.urlopen", return_value=FakeResponse()):
+            with self.assertRaisesRegex(WebSearchError, "bloque"):
+                search_web("Hamilton")
+
+    def test_returns_empty_list_for_valid_feed_without_matches(self) -> None:
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self, _limit):
+                return b"<rss><channel><title>Bing: unlikely</title></channel></rss>"
+
+        with patch("tools.web_search.urlopen", return_value=FakeResponse()):
+            self.assertEqual(search_web("unlikely query"), [])
 
     def test_controller_sends_search_results_to_the_model(self) -> None:
         result = SearchResult("Example", "https://example.com", "A summary.")
