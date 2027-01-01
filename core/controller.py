@@ -8,6 +8,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Literal
 
+from core.Agent import HERRAMIENTAS, AgentError, HamiltonAgent
 from core.config import (
     MAX_HISTORY_MESSAGES,
     MODEL_NAME,
@@ -79,6 +80,7 @@ class HamiltonController:
             memoria_personal=self.personal_memory,
             base_conocimiento=self.knowledge_base,
         )
+        self.agente = HamiltonAgent(self._request_agent_response, HERRAMIENTAS)
         system_prompt = self._build_system_prompt()
         self.messages: list[dict[str, str]] = [
             {"role": "system", "content": system_prompt},
@@ -446,6 +448,25 @@ class HamiltonController:
             + "\n\n".join(entries)
         )
 
+    def _request_agent_response(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+            "options": {"temperature": TEMPERATURE},
+        }
+        if tools is not None:
+            payload["tools"] = tools
+        return post_json(
+            f"{OLLAMA_URL}/api/chat",
+            payload,
+            timeout=REQUEST_TIMEOUT_SECONDS,
+        )
+
     def send_message(
         self,
         user_text: str,
@@ -472,28 +493,23 @@ class HamiltonController:
         ]
         if images:
             payload_messages[-1]["images"] = images
-        payload = {
-            "model": self.model,
-            "messages": payload_messages,
-            "stream": False,
-            "options": {"temperature": TEMPERATURE},
-        }
-
         try:
-            result = post_json(
-                f"{OLLAMA_URL}/api/chat",
-                payload,
-                timeout=REQUEST_TIMEOUT_SECONDS,
-            )
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            answer = self.agente.procesar(payload_messages, self.model).strip()
+        except (
+            AgentError,
+            WebSearchError,
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            TimeoutError,
+            json.JSONDecodeError,
+        ):
             self.messages.pop()
             raise
 
-        answer = result.get("message", {}).get("content", "").strip()
         if not answer:
             answer = "[El modelo devolvió una respuesta vacía.]"
-        eval_count = result.get("eval_count")
-        eval_duration = result.get("eval_duration")
+        eval_count = self.agente.ultima_respuesta.get("eval_count")
+        eval_duration = self.agente.ultima_respuesta.get("eval_duration")
         self.last_generation = (eval_count, eval_duration)
         self.messages.append({"role": "assistant", "content": answer})
         self.last_persistence_error = None
@@ -508,6 +524,12 @@ class HamiltonController:
         start = time.perf_counter()
         try:
             answer = self.send_message(user_text, web_context)
+        except AgentError as exc:
+            print(f"\rNo se pudo completar la acción del agente: {exc}")
+            return
+        except WebSearchError as exc:
+            print(f"\rNo se pudo realizar la búsqueda: {exc}")
+            return
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             print(f"\rError HTTP de Ollama ({exc.code}): {detail}")

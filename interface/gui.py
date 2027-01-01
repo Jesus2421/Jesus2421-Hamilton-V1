@@ -21,6 +21,7 @@ import speech_recognition as sr
 from edge_tts.exceptions import EdgeTTSException
 
 from actuators.speech.engene import TTSEngine
+from core.Agent import AgentError
 from core.config import APP_NAME, IDLE_TIMEOUT_SECONDS, MODEL_NAME, OLLAMA_URL
 from core.controller import HamiltonController
 from core.hibernation import idle_timeout_elapsed
@@ -624,6 +625,10 @@ class HamiltonGUI:
             self.responses.put((True, self._persistence_warning(answer)))
         except (KnowledgeBaseError, PersonalMemoryError) as exc:
             self.responses.put((False, f"No se pudo recuperar el contexto: {exc}"))
+        except AgentError as exc:
+            self.responses.put((False, f"No se pudo completar la acción del agente: {exc}"))
+        except WebSearchError as exc:
+            self.responses.put((False, f"No se pudo realizar la búsqueda: {exc}"))
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", errors="replace")
             self.responses.put((False, f"Error HTTP de Ollama ({exc.code}): {detail}\nComprueba que el modelo esté instalado: ollama pull {self.controller.model}"))
